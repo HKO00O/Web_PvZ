@@ -1,9 +1,10 @@
 // 波次系统：单关无限模式
-// - N=1..4：仅 basic，数量 5+N，间隔 6000ms
-// - N=5..9：basic 70% / cone 30%，数量 8+N
-// - N≥10：basic 50% / cone 30% / bucket 20%；每 10 波 isHugeWave=true（间隔 1000ms、数量 ×2、末尾追加 1 个 flag、播 hugeWave + siren）
+// - N=1..2：仅 basic+少量 cone，数量 10+N*2，间隔 4000ms
+// - N=3..5：basic/cone/bucket，数量 16+N*2
+// - N=6..9：重装比例上升，数量 22+N*2
+// - N≥10：路障+铁桶占大头，数量 28+N*2；每 10 波 isHugeWave=true（间隔 1000ms、数量 ×2、末尾追加 1 个 flag、播 hugeWave + siren）
 // - HP 倍率 1.0 * 1.05^(N-1)
-// - 推进：spawned == total 且场上 zombies.length==0 → 5s 倒计时 → next wave
+// - 推进：spawned == total 且场上 zombies.length==0 → 倒计时 → next wave
 import {
   HUGE_WAVE_DURATION_MS, HUGE_WAVE_SPAWN_MS, NEXT_WAVE_COUNTDOWN_MS,
   SPAWN_BASE_INTERVAL_MS, type ZombieKind,
@@ -18,12 +19,16 @@ export interface Wave {
   total: number
   composition: Record<ZombieKind, number>
   spawnInterval: number
+  // 每个出怪节拍同时释放的僵尸数量（随波次递增，制造集中压力）
+  batchSize: number
   hpMul: number
   isHugeWave: boolean
 }
 
 export interface WaveSystemState {
   current: Wave | null
+  // 最近一波（含已结束）的序号，用于在倒计时阶段推算下一波序号
+  lastIndex: number
   spawned: number
   // 倒计时（gameTime ms 起算）
   countdownStartAt: number
@@ -37,6 +42,7 @@ export interface WaveSystemState {
 export function createWaveSystemState(): WaveSystemState {
   return {
     current: null,
+    lastIndex: 0,
     spawned: 0,
     countdownStartAt: 0,
     countdownEnd: 0,
@@ -52,26 +58,31 @@ export function buildWave(index: number): Wave {
   let composition: Record<ZombieKind, number>
   if (index <= 2) {
     // 开局热身：仅普通 + 少量路障，让玩家有时间布阵
-    total = 5 + index
-    composition = { basic: 0.8, cone: 0.2, bucket: 0, flag: 0 }
+    total = 7 + index
+    composition = { basic: 0.75, cone: 0.2, bucket: 0, flag: 0.05 }
   } else if (index <= 5) {
     // 路障常驻、铁桶开始登场
-    total = 7 + index
-    composition = { basic: 0.55, cone: 0.3, bucket: 0.15, flag: 0 }
+    total = 14 + index * 2
+    composition = { basic: 0.5, cone: 0.3, bucket: 0.15, flag: 0.05 }
   } else if (index <= 9) {
     // 重装比例进一步上升
-    total = 9 + index
-    composition = { basic: 0.4, cone: 0.35, bucket: 0.25, flag: 0 }
+    total = 21 + index * 2
+    composition = { basic: 0.2, cone: 0.35, bucket: 0.35, flag: 0.1 }
   } else {
     // 后期：路障 + 铁桶占大头
-    total = 10 + index
-    composition = { basic: 0.3, cone: 0.35, bucket: 0.35, flag: 0 }
+    total = 28 + index * 2
+    composition = { basic: 0.1, cone: 0.4, bucket: 0.4, flag: 0.1 }
   }
   if (isHuge) total *= 2
+  // 每节拍释放的数量随波次递增：越往后僵尸越成群涌入，难度真正爬升
+  // 普通波 2 起步、每 2 波 +1，巨潮直接翻倍且封顶更高
+  let batchSize = 2 + Math.floor((index - 1) / 2)
+  batchSize = Math.min(batchSize, 5)
+  if (isHuge) batchSize = Math.min(batchSize * 2, 10)
   return {
     index, total, composition,
     spawnInterval: isHuge ? HUGE_WAVE_SPAWN_MS : SPAWN_BASE_INTERVAL_MS,
-    hpMul, isHugeWave: isHuge,
+    batchSize, hpMul, isHugeWave: isHuge,
   }
 }
 
@@ -102,12 +113,14 @@ export function startWave(
 ) {
   const w = buildWave(index)
   state.current = w
+  state.lastIndex = index
   state.spawned = 0
   state.countdownEnd = 0
   // 接管 SpawnSystem
   spawn.manualMode = true
   spawn.queue = buildQueue(w)
   spawn.intervalMs = w.spawnInterval
+  spawn.batchSize = w.batchSize
   spawn.hpMultiplier = w.hpMul
   spawn.hugeWave = w.isHugeWave
   spawn.index = 0
@@ -148,7 +161,8 @@ export function updateWaveSystem(
     cb.onCountdownTick(left)
     if (now >= state.countdownEnd) {
       state.countdownEnd = 0
-      const next = (state.current?.index ?? 0) + 1
+      // current 在上一波结束时已置空，用 lastIndex 推算下一波序号
+      const next = state.lastIndex + 1
       startWave(state, spawn, next, now, cb)
     }
     return
